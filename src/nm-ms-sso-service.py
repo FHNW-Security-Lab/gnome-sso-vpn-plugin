@@ -199,6 +199,10 @@ PHYSICAL_UPLINK_TYPES = {
 }
 
 
+class UnusableTunnelError(RuntimeError):
+    """An authenticated AnyConnect tunnel failed its data-path checks."""
+
+
 class VPNPluginService(dbus.service.Object):
     """NetworkManager VPN Plugin D-Bus Service."""
 
@@ -233,6 +237,7 @@ class VPNPluginService(dbus.service.Object):
         self.preexisting_tun_devices = set()
         self.ipv6_leak_protection_enabled = False
         self.dns_leak_protection_ready = False
+        self.tunnel_dns_unresponsive = False
         # NetworkManager-owned uplinks captured before the VPN changes routing
         # or DNS.  They are reapplied only when post-disconnect health checks
         # show that the base network did not recover on its own.
@@ -1503,20 +1508,26 @@ class VPNPluginService(dbus.service.Object):
             return False
 
     def _consume_vpn_stdout(self, output_buffer: str, openconnect_reported_up: bool, process=None):
-        """Drain any available OpenConnect output without blocking."""
-        process = process or self.vpn_process
-        if not process or not process.stdout:
+        """Drain at most 64 KiB of available output without blocking checks."""
+        process = process or getattr(self, "vpn_process", None)
+        stdout = getattr(process, "stdout", None)
+        if stdout is None:
             return output_buffer, openconnect_reported_up
 
-        while True:
+        remaining_bytes = 65536
+        while remaining_bytes > 0:
             try:
-                chunk = process.stdout.read(4096)
+                chunk = stdout.read(min(4096, remaining_bytes))
             except (BlockingIOError, IOError):
                 break
             except Exception:
                 break
 
-            if not chunk:
+            # BufferedReader uses None for a nonblocking read with no data.
+            # Only a real EOF may flush an unterminated final line.
+            if chunk is None:
+                break
+            if chunk == b"":
                 partial = getattr(self, "_vpn_stdout_partial", "")
                 if partial:
                     openconnect_reported_up = self._process_vpn_output_line(
@@ -1526,6 +1537,9 @@ class VPNPluginService(dbus.service.Object):
                     self._vpn_stdout_partial = ""
                 break
 
+            if not isinstance(chunk, bytes):
+                break
+            remaining_bytes -= len(chunk)
             text = chunk.decode('utf-8', errors='replace')
             output_buffer += text
             if len(output_buffer) > 65536:
@@ -1535,7 +1549,7 @@ class VPNPluginService(dbus.service.Object):
             self._vpn_stdout_partial = ""
             for line in pending.splitlines(keepends=True):
                 if not line.endswith(('\n', '\r')):
-                    self._vpn_stdout_partial = line
+                    self._vpn_stdout_partial = line[-65536:]
                     continue
                 openconnect_reported_up = self._process_vpn_output_line(
                     line.rstrip('\r\n'),
@@ -1551,6 +1565,30 @@ class VPNPluginService(dbus.service.Object):
             return openconnect_reported_up
 
         line_lc = line.lower()
+        # Transport diagnostics deliberately log fixed labels, never arbitrary
+        # child text: suffixes can contain session identifiers or server data.
+        transport_events = (
+            (("cstp connected",), "TLS tunnel established", True),
+            (("established dtls connection", "dtls connected"), "DTLS established", True),
+            (("dtls handshake timed out", "dtls handshake failed"), "DTLS handshake failed", False),
+            (("dtls dead peer detected",), "DTLS peer timed out", False),
+            (("dtls initialised", "attempt new dtls connection"), "DTLS negotiation started", False),
+            (("falling back to ssl",), "TLS fallback", False),
+            (("connect banner:",), "connection banner received", False),
+            (("connected as ",), "tunnel configuration complete", True),
+            (("failed to spawn script ", "script did not complete"), "vpnc-script failed", False),
+        )
+        for prefixes, event, session_up in transport_events:
+            if stripped.lower().startswith(prefixes):
+                log.info(f"OpenConnect transport: {event}")
+                if session_up and not openconnect_reported_up:
+                    log.info("OpenConnect reported tunnel session up")
+                return openconnect_reported_up or session_up
+        if line_lc.startswith("script '") and (
+            " returned error " in line_lc or " exited abnormally " in line_lc
+        ):
+            log.warning("OpenConnect transport: vpnc-script failed")
+            return openconnect_reported_up
         if 'DNS' in line.upper():
             log.info(f"OpenConnect DNS info: {stripped}")
             ips = re.findall(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b', line)
@@ -2117,6 +2155,7 @@ class VPNPluginService(dbus.service.Object):
         uplink on multi-homed hosts.  Poll until routing converges rather than
         failing that race, while still failing closed when it never does.
         """
+        self.tunnel_dns_unresponsive = False
         if timeout_seconds is None:
             timeout_seconds = self._parse_positive_int(
                 os.environ.get("MS_SSO_NM_DNS_TUNNEL_ROUTE_TIMEOUT_SECONDS"),
@@ -2137,10 +2176,17 @@ class VPNPluginService(dbus.service.Object):
                 )
                 return []
 
+            if process is not None:
+                # OpenConnect must keep forwarding while DNS validation waits.
+                # Drain its bounded pipe so verbose startup cannot block the
+                # child, and surface fixed transport milestones during probes.
+                self._consume_vpn_stdout("", True, process=process)
+
             # Report the reason for giving up only on the final pass, so a
             # transient pre-convergence mismatch does not spam the journal.
             final_pass = time.monotonic() >= deadline
             working = []
+            routed_candidates = 0
             for server in candidates:
                 if not self._dns_route_uses_tunnel(
                     server,
@@ -2148,11 +2194,17 @@ class VPNPluginService(dbus.service.Object):
                     log_mismatch=final_pass,
                 ):
                     continue
-                if not self._probe_dns_server(
+                routed_candidates += 1
+                answered = self._probe_dns_server(
                     server,
                     tun_device=tun_device,
                     require_answer=True,
-                ):
+                )
+                if process is not None:
+                    self._consume_vpn_stdout("", True, process=process)
+                if self._is_connect_cancelled(connect_generation):
+                    return []
+                if not answered:
                     if final_pass:
                         log.warning(
                             f"VPN DNS server {server} did not answer through {tun_device}"
@@ -2169,6 +2221,10 @@ class VPNPluginService(dbus.service.Object):
                     )
                 return working
             if final_pass:
+                # Distinguish a dead tunnel data path from a route/policy
+                # failure. Only the former can justify refreshing a cached
+                # AnyConnect session; never infer that from an error string.
+                self.tunnel_dns_unresponsive = bool(routed_candidates)
                 return []
 
             waited = True
@@ -2183,6 +2239,7 @@ class VPNPluginService(dbus.service.Object):
     ) -> bool:
         """Select and validate tunnel-only recursive DNS before Config/STARTED."""
         self.dns_leak_protection_ready = False
+        self.tunnel_dns_unresponsive = False
         if self._is_connect_cancelled(connect_generation):
             return False
         if process is not None and process is not getattr(self, "vpn_process", None):
@@ -3324,6 +3381,32 @@ class VPNPluginService(dbus.service.Object):
                         # fresh-auth retries need the base network again.
                         self._cleanup_dns()
 
+                    if isinstance(error_msg, UnusableTunnelError):
+                        final_error = str(error_msg)
+                        if (
+                            protocol == 'anyconnect'
+                            and used_cache
+                            and attempt < max_attempts - 1
+                        ):
+                            log.warning(
+                                "Cached AnyConnect session produced an unusable tunnel; "
+                                "clearing it before one fresh SAML attempt"
+                            )
+                            clear_nm_cookies(connection_name)
+                            if not self._wait_for_base_network_before_connect(
+                                connect_generation
+                            ):
+                                raise Exception(
+                                    "Base network did not recover before fresh "
+                                    "AnyConnect authentication"
+                                )
+                            final_error = None
+                            continue
+                        # A fresh session failing the same validation is not
+                        # helped by repeating MFA inside this activation.
+                        terminal_auth_failure = True
+                        break
+
                     if self._is_leak_protection_failure(error_msg):
                         # Retrying authentication cannot repair a local DNS or
                         # IPv6 kill-switch failure and could needlessly repeat MFA.
@@ -3813,8 +3896,10 @@ class VPNPluginService(dbus.service.Object):
                 except Exception:
                     pass
                 self._cleanup_dns()
-                if protocol == 'anyconnect' and used_cache:
-                    return (False, "Cached cookie produced an unusable tunnel", 0)
+                if protocol == 'anyconnect':
+                    return (False, UnusableTunnelError(
+                        unusable_reason or "AnyConnect tunnel is not usable"
+                    ), 0)
                 return (False, unusable_reason or "VPN tunnel is not usable", 0)
 
             log.info(f"Tunnel has IPv4 {self.current_tun_device}: {ip_addr}/{prefix}")
@@ -3829,6 +3914,13 @@ class VPNPluginService(dbus.service.Object):
                 connect_generation,
                 process=vpn_process,
             ):
+                if (
+                    protocol == 'anyconnect'
+                    and self.tunnel_dns_unresponsive
+                ):
+                    raise UnusableTunnelError(
+                        "VPN DNS servers did not answer through the owned tunnel"
+                    )
                 leak_failure = "no tunnel-only DNS path could be enforced"
 
             if leak_failure:
@@ -3871,8 +3963,10 @@ class VPNPluginService(dbus.service.Object):
                     except Exception:
                         pass
                     self._cleanup_dns()
-                    if protocol == 'anyconnect' and used_cache:
-                        return (False, "Cached cookie produced an unusable tunnel", 0)
+                    if protocol == 'anyconnect':
+                        return (False, UnusableTunnelError(
+                            unusable_reason or "AnyConnect tunnel is not stable"
+                        ), 0)
                     return (False, unusable_reason or "VPN tunnel is not stable", 0)
 
             log.info(f"Validated tunnel {self.current_tun_device}: {ip_addr}/{prefix}")
@@ -4076,6 +4170,8 @@ class VPNPluginService(dbus.service.Object):
                 # post-STARTED terminal path so NM withdraws the activation
                 # before any cleanup or retry.
                 return (True, error_msg, uptime_seconds)
+            if isinstance(e, UnusableTunnelError):
+                return (False, e, 0)
             # Check if it's a cookie rejection error
             if 'cookie' in error_msg.lower() and ('reject' in error_msg.lower() or 'invalid' in error_msg.lower()):
                 return (False, "Cookie rejected by server", 0)

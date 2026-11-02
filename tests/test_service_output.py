@@ -10,7 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -112,6 +112,18 @@ class OpenConnectOutputTests(unittest.TestCase):
         self.assertFalse(reported_up)
         self.assertEqual(self.service.vpn_dns_servers, ["10.0.0.53"])
 
+    def test_nonblocking_none_preserves_partial_dns_line(self):
+        output, reported_up = self.service._consume_vpn_stdout(
+            "", False, process=FakeProcess([b"Got DNS server 10.0.0.5", None]),
+        )
+        self.assertEqual(self.service.vpn_dns_servers, [])
+        self.assertEqual(self.service._vpn_stdout_partial, "Got DNS server 10.0.0.5")
+        self.service._consume_vpn_stdout(
+            output, reported_up, process=FakeProcess([b"3\n", None]),
+        )
+        self.assertEqual(self.service.vpn_dns_servers, ["10.0.0.53"])
+        self.assertEqual(self.service._vpn_stdout_partial, "")
+
     def test_unterminated_final_session_marker_is_flushed_at_eof(self):
         _output, reported_up = self.service._consume_vpn_stdout(
             "",
@@ -121,6 +133,62 @@ class OpenConnectOutputTests(unittest.TestCase):
 
         self.assertTrue(reported_up)
         self.assertEqual(self.service._vpn_stdout_partial, "")
+
+    def test_continuous_child_output_cannot_starve_connection_checks(self):
+        stdout = MagicMock()
+        stdout.read.side_effect = lambda size: b"x" * size
+        output, reported_up = self.service._consume_vpn_stdout(
+            "", False, process=SimpleNamespace(stdout=stdout),
+        )
+        self.assertFalse(reported_up)
+        self.assertEqual(len(output), 65536)
+        self.assertEqual(len(self.service._vpn_stdout_partial), 65536)
+        self.assertEqual(stdout.read.call_count, 16)
+
+    def test_transport_diagnostics_never_log_child_suffixes(self):
+        with patch.object(SERVICE_MODULE.log, "info") as info:
+            for line in (
+                "DTLS handshake failed: cookie=secret route domain",
+                "Established DTLS connection (using GnuTLS). cookie=secret",
+                "Falling back to SSL: cookie=secret",
+                "Connect Banner: cookie=secret",
+                "Connected as 10.0.0.1 cookie=secret",
+            ):
+                self.service._process_vpn_output_line(line, True)
+        self.assertEqual([call.args[0] for call in info.call_args_list], [
+            "OpenConnect transport: DTLS handshake failed",
+            "OpenConnect transport: DTLS established",
+            "OpenConnect transport: TLS fallback",
+            "OpenConnect transport: connection banner received",
+            "OpenConnect transport: tunnel configuration complete",
+        ])
+
+    def test_dns_validation_drains_child_before_and_after_probe(self):
+        process = FakeProcess([
+            b"DTLS handshake failed: private\n", BlockingIOError(),
+            b"Established DTLS connection (using GnuTLS). private\n", BlockingIOError(),
+        ])
+        process.poll = lambda: None
+        self.service.vpn_process = process
+
+        def probe(*_args, **_kwargs):
+            # Startup output was consumed before the blocking network probe.
+            self.assertEqual(len(process.stdout.reads), 2)
+            return True
+
+        with patch.object(
+            self.service, "_dns_route_uses_tunnel", return_value=True,
+        ), patch.object(
+            self.service, "_probe_dns_server", side_effect=probe,
+        ), patch.object(SERVICE_MODULE.log, "info") as info:
+            self.assertEqual(self.service._collect_tunnel_dns_servers(
+                ["10.0.0.53"], "tun-ms-sso7", 1, 2, process=process,
+            ), ["10.0.0.53"])
+        self.assertEqual(process.stdout.reads, [])
+        self.assertEqual([call.args[0] for call in info.call_args_list], [
+            "OpenConnect transport: DTLS handshake failed",
+            "OpenConnect transport: DTLS established",
+        ])
 
     def test_stale_connected_callback_cannot_touch_new_process(self):
         current_process = object()
@@ -1405,6 +1473,7 @@ class OpenConnectOutputTests(unittest.TestCase):
             )
 
         self.assertEqual(working, [])
+        self.assertFalse(self.service.tunnel_dns_unresponsive)
         probe.assert_not_called()
         # The mismatch is reported once the wait is abandoned, not per poll.
         self.assertEqual(
@@ -1431,7 +1500,94 @@ class OpenConnectOutputTests(unittest.TestCase):
             )
 
         self.assertEqual(working, [])
+        self.assertFalse(self.service.tunnel_dns_unresponsive)
         route.assert_not_called()
+
+    def test_unresponsive_dns_is_distinct_from_resolver_policy_failure(self):
+        process = SimpleNamespace(poll=lambda: None)
+        self.service.vpn_process = process
+        with patch.object(
+            self.service, "_dns_candidates_for_vpn", return_value=["10.0.0.53"],
+        ), patch.object(
+            self.service, "_dns_route_uses_tunnel", return_value=True,
+        ), patch.object(
+            self.service, "_probe_dns_server", return_value=False,
+        ), patch.object(
+            self.service, "_apply_full_dns_resolved", return_value=False,
+        ) as apply_dns, patch.object(
+            SERVICE_MODULE.time, "monotonic", side_effect=[0, 30],
+        ):
+            self.assertFalse(self.service._prepare_vpn_dns_protection(
+                "anyconnect", "tun-ms-sso7", 2, process=process,
+            ))
+        self.assertTrue(self.service.tunnel_dns_unresponsive)
+        self.assertFalse(self.service.dns_leak_protection_ready)
+        apply_dns.assert_not_called()
+
+        # A subsequent validation that reaches DNS but cannot configure
+        # resolved must not inherit the prior session's refresh permission.
+        with patch.object(
+            self.service, "_dns_candidates_for_vpn", return_value=["10.0.0.53"],
+        ), patch.object(
+            self.service, "_dns_route_uses_tunnel", return_value=True,
+        ), patch.object(
+            self.service, "_probe_dns_server", return_value=True,
+        ), patch.object(
+            self.service, "_apply_full_dns_resolved", return_value=False,
+        ):
+            self.assertFalse(self.service._prepare_vpn_dns_protection(
+                "anyconnect", "tun-ms-sso7", 2, process=process,
+            ))
+        self.assertFalse(self.service.tunnel_dns_unresponsive)
+        self.assertFalse(self.service.dns_leak_protection_ready)
+
+    def test_anyconnect_dns_nonresponse_stops_child_without_reporting_connected(self):
+        process = MagicMock()
+        process.poll.return_value = None
+        self.service.owned_tun_devices = set()
+        self.service.owned_tun_ifindices = {}
+        clock = iter(range(100))
+        patches = {
+            "_get_openconnect_resolve_arg": None,
+            "_ensure_tun_available": True,
+            "_apply_ipv6_leak_protection": True,
+            "_write_openconnect_state": None,
+            "_consume_vpn_stdout": ("CSTP connected", True),
+            "_link_ifindex": 42,
+            "_wait_for_usable_tunnel": (True, None, "10.0.0.10", 32),
+            "_dns_candidates_for_vpn": ["10.0.0.53"],
+            "_dns_route_uses_tunnel": True,
+            "_probe_dns_server": False,
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(
+                os.environ, {"MS_SSO_NM_DNS_TUNNEL_ROUTE_TIMEOUT_SECONDS": "1"},
+            ))
+            for method, result in patches.items():
+                stack.enter_context(patch.object(self.service, method, return_value=result))
+            stack.enter_context(patch.object(
+                self.service, "_list_tun_devices", side_effect=[set(), {"tun-ms-sso2"}],
+            ))
+            stack.enter_context(patch.object(
+                self.service, "_create_anyconnect_cookie_config_fd",
+                side_effect=lambda _cookie: os.open(os.devnull, os.O_RDONLY),
+            ))
+            stack.enter_context(patch.object(SERVICE_MODULE.subprocess, "Popen", return_value=process))
+            stack.enter_context(patch.object(SERVICE_MODULE.fcntl, "fcntl", return_value=0))
+            stack.enter_context(patch.object(SERVICE_MODULE.time, "monotonic", side_effect=lambda: next(clock)))
+            stop = stack.enter_context(patch.object(self.service, "_stop_vpn_process"))
+            apply_dns = stack.enter_context(patch.object(self.service, "_apply_full_dns_resolved"))
+            emit = stack.enter_context(patch.object(SERVICE_MODULE.GLib, "idle_add"))
+            success, error, uptime = self.service._attempt_vpn_connection(
+                "vpn.example.edu", "anyconnect", {"webvpn": "cached"},
+                used_cache=True, connect_generation=2,
+            )
+        self.assertFalse(success)
+        self.assertIsInstance(error, SERVICE_MODULE.UnusableTunnelError)
+        self.assertEqual(uptime, 0)
+        stop.assert_called_once()
+        apply_dns.assert_not_called()
+        emit.assert_not_called()
 
     def test_prepare_dns_protection_filters_to_tunnel_responders(self):
         process = object()
@@ -1660,6 +1816,118 @@ class OpenConnectOutputTests(unittest.TestCase):
         self.service.dns_leak_protection_ready = True
         self.service._apply_ipv6_leak_protection = lambda: False
         self.assertFalse(self.service._emit_connected(2, process, "tun-ms-sso7"))
+
+
+class CachedTunnelRecoveryTests(unittest.TestCase):
+    def run_connection(self, first_error, *, protocol="anyconnect", fresh_error=None,
+                       cancel=False, base_recovers=True):
+        service = object.__new__(SERVICE_MODULE.VPNPluginService)
+        service._connect_generation = 2
+        service.cancel_requested = False
+        service.auth_in_progress = False
+        service.auth_generation = None
+        events = []
+        settings = {
+            "connection": {"uuid": "test-vpn"},
+            "vpn": {
+                "data": {
+                    "gateway": "vpn.example.edu", "protocol": protocol,
+                    "username": "test-user", "auto-reconnect": "true",
+                },
+                "secrets": {"password": "test-password"},
+            },
+            "ipv4": {"dns-priority": -100, "dns-search": ["~."]},
+            "ipv6": {"dns-priority": -100},
+        }
+        cached = {"webvpn": "cached", "webvpnc": "config", "portal-userauthcookie": "portal"}
+
+        def attempt(_gateway, _protocol, cookies, _username, **kwargs):
+            events.append("attempt:" + cookies["webvpn"])
+            if kwargs["used_cache"]:
+                if cancel:
+                    service.cancel_requested = True
+                return False, first_error, 0
+            if fresh_error is not None:
+                return False, fresh_error, 0
+            return True, None, 60
+
+        def base_health(*_args):
+            events.append("base")
+            return base_recovers or "cleanup" not in events
+
+        def authenticate(**_kwargs):
+            events.append("saml")
+            return {"webvpn": "fresh", "webvpnc": "config"}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True))
+            for method, value in {
+                "_reset_inactivity_timeout": None,
+                "_systemd_resolved_is_active": False,
+                "_ensure_dns_profile_policy": True,
+                "_capture_base_network_state": None,
+                "_clear_onlink_host_route": None,
+                "_stabilize_gp_gateway_route": True,
+                "_ensure_tun_available": True,
+            }.items():
+                stack.enter_context(patch.object(service, method, return_value=value))
+            stack.enter_context(patch.object(service, "_wait_for_base_network_before_connect", side_effect=base_health))
+            stack.enter_context(patch.object(service, "_attempt_vpn_connection", side_effect=attempt))
+            stack.enter_context(patch.object(service, "_cleanup_dns", side_effect=lambda: events.append("cleanup")))
+            auth = stack.enter_context(patch.object(service, "_do_saml_auth_with_ui_stall_fallback", side_effect=authenticate))
+            stack.enter_context(patch.object(SERVICE_MODULE.socket, "gethostbyname", return_value="192.0.2.10"))
+            stack.enter_context(patch.object(SERVICE_MODULE, "get_nm_stored_cookies", return_value=(cached, None)))
+            clear = stack.enter_context(patch.object(SERVICE_MODULE, "clear_nm_cookies"))
+            stack.enter_context(patch.object(SERVICE_MODULE, "store_nm_cookies"))
+            emit = stack.enter_context(patch.object(SERVICE_MODULE.GLib, "idle_add"))
+            stack.enter_context(patch("traceback.print_exc"))
+            service._connect_thread(settings, 2)
+        return events, auth, clear, emit
+
+    def test_cached_unusable_tunnel_refreshes_once_after_cleanup_and_base_health(self):
+        events, auth, clear, _emit = self.run_connection(
+            SERVICE_MODULE.UnusableTunnelError("VPN DNS servers did not answer"),
+        )
+        self.assertEqual(events, ["base", "base", "attempt:cached", "cleanup", "base", "saml", "attempt:fresh"])
+        auth.assert_called_once()
+        clear.assert_called_once_with("nm-vpn.example.edu")
+
+    def test_fresh_unusable_tunnel_does_not_repeat_saml_or_transport_retry(self):
+        error = SERVICE_MODULE.UnusableTunnelError("VPN DNS servers did not answer")
+        events, auth, clear, emit = self.run_connection(error, fresh_error=error)
+        self.assertEqual(events[-3:], ["saml", "attempt:fresh", "cleanup"])
+        auth.assert_called_once()
+        clear.assert_called_once()
+        self.assertEqual(str(emit.call_args.args[1]), str(error))
+
+    def test_enforcement_failures_preserve_cache_and_never_repeat_saml(self):
+        for protocol in ("anyconnect", "gp"):
+            for reason in ("could not enforce the IPv6 kill route", "no tunnel-only DNS path could be enforced"):
+                with self.subTest(protocol=protocol, reason=reason):
+                    events, auth, clear, _emit = self.run_connection(
+                        SERVICE_MODULE.LEAK_PROTECTION_ERROR_PREFIX + " " + reason,
+                        protocol=protocol,
+                    )
+                    self.assertEqual(events[-2:], ["attempt:cached", "cleanup"])
+                    auth.assert_not_called()
+                    clear.assert_not_called()
+
+    def test_cancellation_preserves_cache_without_fresh_authentication(self):
+        _events, auth, clear, emit = self.run_connection(
+            SERVICE_MODULE.UnusableTunnelError("DNS did not answer"), cancel=True,
+        )
+        auth.assert_not_called()
+        clear.assert_not_called()
+        emit.assert_not_called()
+
+    def test_failed_base_recovery_prevents_fresh_authentication(self):
+        events, auth, clear, emit = self.run_connection(
+            SERVICE_MODULE.UnusableTunnelError("DNS did not answer"), base_recovers=False,
+        )
+        self.assertEqual(events[-3:], ["attempt:cached", "cleanup", "base"])
+        auth.assert_not_called()
+        clear.assert_called_once()
+        self.assertIn("Base network did not recover", emit.call_args.args[1])
 
 
 class NetworkRecoveryTests(unittest.TestCase):

@@ -35,6 +35,8 @@ notification can appear when phone approval is required.
 | `State changed to 6` | This plugin activation stopped; the observer may schedule a retry |
 | `VPN ended ... reconnect scheduled` | The observer has scheduled another activation |
 | `Reconnecting VPN ... (attempt N)` | The observer requested a fresh NetworkManager activation |
+| `Cached AnyConnect session produced an unusable tunnel; clearing it before one fresh SAML attempt` | The cached session failed tunnel validation; cleanup and base-network recovery precede one fresh login |
+| `OpenConnect transport: ...` | TLS/DTLS setup and fallback milestones, including while tunnel DNS is being checked |
 
 Messages may be absent on cached-session connections or differ by MFA method.
 A retry message means another attempt started, not that a tunnel is already up.
@@ -173,6 +175,19 @@ protocol-specific details. To disable UniBas retries, use `auto-reconnect=false`
 on that profile as described above for FHNW.
 
 ## Known limitations in 2.0.7
+
+An accepted AnyConnect session does not by itself prove that tunnel traffic
+works. If the pushed DNS servers route through the owned tunnel but do not
+answer, the plugin keeps the connection inactive. A failed cached session is
+discarded before one fresh login; failure of that fresh tunnel ends the
+activation instead of repeating MFA inside it. Firewall, routing, and resolver
+policy errors remain terminal and do not trigger a session refresh.
+
+Microsoft's `Check your Authenticator app` screen is recognized as a pending
+Authenticator challenge. With a configured TOTP method, the plugin can open
+the alternate methods and enter the code instead of remaining in its password
+submission wait. Authentication diagnostics include fixed UI-state flags to
+identify unrecognized screens without logging their contents.
 
 Some FHNW Microsoft sign-in attempts can still stall after the password-form
 action. Automatic retries have recovered an observed session-expiry disconnect,

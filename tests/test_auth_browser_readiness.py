@@ -1,12 +1,17 @@
 """Real Chromium regression fixtures; all HTTP requests are served locally."""
 import sys
+import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/python'))
 from core.auth import (
     _password_form_hydrated, _combined_action_pattern,
     MICROSOFT_PASSWORD_METHOD_LABELS, MICROSOFT_TOTP_DIRECT_SELECTORS,
+    do_saml_auth,
 )
 from playwright.sync_api import sync_playwright
 
@@ -85,6 +90,89 @@ class BrowserReadinessTests(unittest.TestCase):
     def test_totp_metadata_survives_unknown_language_and_changed_id(self):
         self.page.set_content('<button id="new-totp-choice" data-value="PhoneAppOTP">確認コード</button>')
         self.assertEqual(self.page.locator(','.join(MICROSOFT_TOTP_DIRECT_SELECTORS)).count(), 1)
+
+    def test_check_authenticator_prompt_leaves_pending_password_for_totp(self):
+        """Run the real auth loop against a local, fully routed Microsoft flow."""
+        context = self.browser.new_context()
+        posts = []
+        progress = []
+
+        def route_request(route):
+            request = route.request
+            if request.method == 'POST':
+                posts.append(request.url)
+            if '/+CSCOE+/' in request.url:
+                route.fulfill(content_type='text/html', body='''<script>
+                    location.replace('https://login.microsoftonline.com/local-fixture');
+                </script>''')
+            elif request.url.endswith('/local-fixture'):
+                route.fulfill(content_type='text/html', body='''
+                    <form method="post" action="/password">
+                      <input id="i0118" name="passwd" type="password"
+                        autocomplete="current-password">
+                      <button type="submit">Sign in</button>
+                    </form>''')
+            elif request.url.endswith('/password'):
+                route.fulfill(content_type='text/html', body='''
+                    <h1>Check your Authenticator app</h1>
+                    <div id="idRichContext_DisplaySign">42</div>
+                    <button id="idA_SAASTO_Proofs">Sign in another way</button>
+                    <script>
+                      document.querySelector('button').onclick = () => {
+                        document.body.innerHTML =
+                          '<button data-value="PhoneAppOTP">Use a verification code</button>';
+                        document.querySelector('button').onclick = () => {
+                          document.body.innerHTML =
+                            '<form method="post" action="https://vpn.fixture.test/success">' +
+                            '<input id="idTxtBx_SAOTCC_OTC" name="otc" autocomplete="one-time-code">' +
+                            '<button type="submit">Verify</button></form>';
+                        };
+                      };
+                    </script>''')
+            elif request.url == 'https://vpn.fixture.test/success':
+                context.add_cookies([
+                    {'name': name, 'value': 'fixture-only',
+                     'url': 'https://vpn.fixture.test'}
+                    for name in ('webvpn', 'webvpnc')
+                ])
+                route.fulfill(content_type='text/html', body='<p>Connected</p>')
+            else:
+                route.abort()
+
+        context.route('**/*', route_request)
+        chromium = SimpleNamespace(
+            executable_path=self.playwright.chromium.executable_path,
+            launch_persistent_context=lambda *args, **kwargs: context,
+        )
+        deadline = time.monotonic() + 20
+        try:
+            with patch('core.auth.sync_playwright', return_value=nullcontext(
+                SimpleNamespace(chromium=chromium)
+            )), patch('core.auth.generate_totp', return_value='123456'), patch(
+                'core.auth.seconds_until_totp_rotation', return_value=20
+            ):
+                cookies = do_saml_auth(
+                    'vpn.fixture.test', 'fixture@example.test', 'fixture-password',
+                    totp_secret='fixture-only', mfa_preference='totp',
+                    disable_browser_session_cache=True,
+                    cancel_callback=lambda: time.monotonic() > deadline,
+                    progress_callback=progress.append,
+                )
+        except Exception as exc:
+            self.fail(f'Fixture failed: {exc}; progress={progress}; posts={posts}')
+        finally:
+            context.close()
+
+        self.assertEqual(set(cookies), {'webvpn', 'webvpnc'})
+        self.assertEqual(posts, [
+            'https://login.microsoftonline.com/password',
+            'https://vpn.fixture.test/success',
+        ])
+        self.assertIn('mfa-number-match-detected', progress)
+        self.assertIn('mfa-alternate-methods-opened', progress)
+        self.assertIn('mfa-totp-submitted', progress)
+        self.assertEqual(progress.count('password-action-submitted'), 1)
+        self.assertEqual(progress.count('mfa-totp-submitted'), 1)
 
 
 if __name__ == '__main__':

@@ -229,6 +229,7 @@ MICROSOFT_NUMBER_MATCH_MARKERS = (
 MICROSOFT_AUTHENTICATOR_PUSH_MARKERS = (
     "Approve sign in request",
     "Approve a sign-in request",
+    "Check your Authenticator app",
     "Anmeldeanforderung bestätigen",
     "Anmeldeanforderung genehmigen",
 )
@@ -2275,6 +2276,13 @@ def _password_transition_evidence_message(
     strong_control: bool,
     control_https: bool,
     top_https: bool,
+    passkey_visible: bool = False,
+    primary_picker_visible: bool = False,
+    method_choice_visible: bool = False,
+    alternate_method_visible: bool = False,
+    authenticator_visible: bool = False,
+    otp_visible: bool = False,
+    processing_visible: bool = False,
 ) -> str:
     """Format a privacy-safe, fixed-field password-transition diagnostic."""
     return (
@@ -2303,7 +2311,14 @@ def _password_transition_evidence_message(
         f"strong-control={int(bool(strong_control))} "
         f"control-tls={int(bool(control_https))} "
         f"top-tls={int(bool(top_https))} "
-        f"fed-origin={int(bool(federated_origin_match))}"
+        f"fed-origin={int(bool(federated_origin_match))} "
+        f"passkey={int(bool(passkey_visible))} "
+        f"primary-picker={int(bool(primary_picker_visible))} "
+        f"method-choice={int(bool(method_choice_visible))} "
+        f"alternate-method={int(bool(alternate_method_visible))} "
+        f"authenticator={int(bool(authenticator_visible))} "
+        f"otp={int(bool(otp_visible))} "
+        f"processing={int(bool(processing_visible))}"
     )
 
 
@@ -5893,9 +5908,14 @@ def do_saml_auth(
                     )
                     or _action_available(list(MICROSOFT_ALTERNATE_MFA_LABELS))
                 )
+                passkey_prompt_visible = _page_has_text(
+                    list(MICROSOFT_PASSKEY_MARKERS)
+                )
                 usable_passkey_fallback_visible = bool(
-                    alternate_method_control_visible
-                    and _page_has_text(list(MICROSOFT_PASSKEY_MARKERS))
+                    alternate_method_control_visible and passkey_prompt_visible
+                )
+                primary_method_picker_visible = _page_has_text(
+                    list(MICROSOFT_PRIMARY_METHOD_PICKER_MARKERS)
                 )
                 credential_lookup_waiting, credential_lookup_expired = (
                     microsoft_credential_lookup.wait_state(
@@ -6425,6 +6445,13 @@ def do_saml_auth(
                                 password_transition_snapshot[11]
                                 - password_action_unsafe_write_request_generation,
                             ),
+                            passkey_prompt_visible,
+                            primary_method_picker_visible,
+                            usable_method_choice_visible,
+                            alternate_method_control_visible,
+                            number_match_detected,
+                            usable_otp_control_progress,
+                            processing_visible,
                         )
                         if transition_evidence != last_password_transition_evidence:
                             last_password_transition_evidence = transition_evidence
@@ -6463,6 +6490,13 @@ def do_saml_auth(
                                     strong_control=transition_evidence[19],
                                     control_https=transition_evidence[20],
                                     top_https=transition_evidence[21],
+                                    passkey_visible=transition_evidence[25],
+                                    primary_picker_visible=transition_evidence[26],
+                                    method_choice_visible=transition_evidence[27],
+                                    alternate_method_visible=transition_evidence[28],
+                                    authenticator_visible=transition_evidence[29],
+                                    otp_visible=transition_evidence[30],
+                                    processing_visible=transition_evidence[31],
                                 )
                             )
                     if password_credential_tainted:

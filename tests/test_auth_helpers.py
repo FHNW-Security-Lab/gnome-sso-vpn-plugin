@@ -1322,6 +1322,13 @@ class BrowserUiRecoveryTests(unittest.TestCase):
             strong_control=True,
             control_https=True,
             top_https=True,
+            passkey_visible=True,
+            primary_picker_visible=False,
+            method_choice_visible=True,
+            alternate_method_visible=True,
+            authenticator_visible=False,
+            otp_visible=False,
+            processing_visible=True,
         )
 
         self.assertEqual(
@@ -1332,7 +1339,9 @@ class BrowserUiRecoveryTests(unittest.TestCase):
             "lookup-pending=0 deferred=1 "
             "same-control=0 same-ui=0 filled=0 discovery=0 error=0 "
             "microsoft=1 origin-continuity=1 strong-form=1 "
-            "strong-control=1 control-tls=1 top-tls=1 fed-origin=1",
+            "strong-control=1 control-tls=1 top-tls=1 fed-origin=1 "
+            "passkey=1 primary-picker=0 method-choice=1 alternate-method=1 "
+            "authenticator=0 otp=0 processing=1",
         )
         for forbidden in ("http", "@", "password=", "secret"):
             self.assertNotIn(forbidden, diagnostic.casefold())
