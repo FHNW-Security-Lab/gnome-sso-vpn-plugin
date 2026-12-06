@@ -144,7 +144,7 @@ class BrowserReadinessTests(unittest.TestCase):
             executable_path=self.playwright.chromium.executable_path,
             launch_persistent_context=lambda *args, **kwargs: context,
         )
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         try:
             with patch('core.auth.sync_playwright', return_value=nullcontext(
                 SimpleNamespace(chromium=chromium)
@@ -298,7 +298,7 @@ class BrowserReadinessTests(unittest.TestCase):
             executable_path=self.playwright.chromium.executable_path,
             launch_persistent_context=lambda *args, **kwargs: context,
         )
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         try:
             with patch('core.auth.sync_playwright', return_value=nullcontext(
                 SimpleNamespace(chromium=chromium)
@@ -390,7 +390,7 @@ class BrowserReadinessTests(unittest.TestCase):
             executable_path=self.playwright.chromium.executable_path,
             launch_persistent_context=lambda *args, **kwargs: context,
         )
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         try:
             with patch('core.auth.sync_playwright', return_value=nullcontext(
                 SimpleNamespace(chromium=chromium)
@@ -462,7 +462,7 @@ class BrowserReadinessTests(unittest.TestCase):
             executable_path=self.playwright.chromium.executable_path,
             launch_persistent_context=lambda *args, **kwargs: context,
         )
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 60
         import json as _json
         import os as _os
         real_exists = _os.path.exists

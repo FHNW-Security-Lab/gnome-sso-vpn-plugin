@@ -1,3 +1,16 @@
+network-manager-ms-sso (2.0.8-1) unstable; urgency=medium
+
+  * Ignore hidden Microsoft moveOffScreen password decoys during username discovery
+  * Recognize Microsoft RemoteNGC ("Approve sign in" / #idRemoteNGC_DisplaySign) prompts
+  * Switch pre-password RemoteNGC prompts directly to password + TOTP and notify in push mode
+  * Compare post-submit transitions against the saved submission UI fingerprint
+  * Harden nm-ms-sso-reconnect so explicit user disconnects never trigger auto-reconnect
+  * Refresh unusable cached AnyConnect sessions once after network cleanup
+  * Keep OpenConnect transport output flowing during tunnel DNS validation
+  * Expand troubleshooting docs and real-Chromium / reconnect regression coverage
+
+ -- MS SSO OpenConnect Maintainers <maintainers@example.com>  Sun, 06 Dec 2026 22:34:00 +0100
+
 network-manager-ms-sso (2.0.7-1) unstable; urgency=medium
 
   * Reconnect manually enabled VPNs after session expiry, failure, and resume

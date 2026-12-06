@@ -176,7 +176,7 @@ See [UniBas reconnect settings](../README.md#unibas-reconnect-settings) for the
 protocol-specific details. To disable UniBas retries, use `auto-reconnect=false`
 on that profile as described above for FHNW.
 
-## Known limitations in 2.0.7
+## Known limitations in 2.0.8
 
 An accepted AnyConnect session does not by itself prove that tunnel traffic
 works. If the pushed DNS servers route through the owned tunnel but do not
