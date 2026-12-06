@@ -160,6 +160,7 @@ MICROSOFT_PUSH_METHOD_LABELS = (
 MICROSOFT_PASSWORD_METHOD_LABELS = (
     'Utiliser mon mot de passe',
     'Utiliser votre mot de passe',
+    'Utilisez votre mot de passe à la place',
     'Usa la password',
     'Usa invece la password',
     'Usar mi contraseña',
@@ -222,16 +223,34 @@ MICROSOFT_CREDENTIAL_INVALID_SELECTORS = (
 
 MICROSOFT_NUMBER_MATCH_MARKERS = (
     "Enter the number shown to sign in",
+    "Enter the number if prompted",
+    "enter the number you see below",
     "Geben Sie die Nummer ein",
     "Geben Sie die angezeigte Zahl ein",
+    "Entrez le numéro si vous y êtes invité",
+    "entrez le nombre que vous voyez ci-dessous",
+    "Immettere il numero, se richiesto",
+    "immettere il numero visualizzato di seguito",
 )
 
 MICROSOFT_AUTHENTICATOR_PUSH_MARKERS = (
     "Approve sign in request",
     "Approve a sign-in request",
+    "Approve sign in",
+    "Approve the request we sent to your phone",
+    "Open your Authenticator app and approve the request",
     "Check your Authenticator app",
     "Anmeldeanforderung bestätigen",
     "Anmeldeanforderung genehmigen",
+    "Anmeldung genehmigen",
+    "Genehmigen Sie die Anforderung, die wir an Ihr Telefon gesendet haben",
+    "Öffnen Sie Ihre Authenticator-App, und genehmigen Sie die Anforderung",
+    "Approuver la connexion",
+    "Approuvez la demande que nous avons envoyé à votre téléphone",
+    "Ouvrez votre application Authenticator et approuvez la demande",
+    "Approva l'accesso",
+    "Approvare la richiesta inviata al telefono per accedere",
+    "Aprire l'app Authenticator e approvare la richiesta",
 )
 
 MICROSOFT_PUSH_DELIVERY_FAILURE_MARKERS = (
@@ -244,6 +263,7 @@ MICROSOFT_PUSH_DELIVERY_FAILURE_MARKERS = (
 
 MICROSOFT_NUMBER_MATCH_SELECTORS = (
     "#idRichContext_DisplaySign",
+    "#idRemoteNGC_DisplaySign",
     "[data-testid='displaySign']",
     "[data-test-id='displaySign']",
     ".displaySign",
@@ -2647,6 +2667,57 @@ def _passkey_fallback_route(
     return "password"
 
 
+def _pre_password_authenticator_prefers_password(
+    password_already_submitted: bool,
+    prefer_totp: bool,
+    totp_choice_visible: bool,
+    password_method_visible: bool,
+) -> bool:
+    """Leave a pre-password passwordless Authenticator prompt for password+TOTP."""
+    return bool(
+        prefer_totp
+        and not password_already_submitted
+        and not totp_choice_visible
+        and password_method_visible
+    )
+
+
+def _input_visually_usable_traits(
+    *,
+    is_connected: bool = True,
+    aria_hidden: bool = False,
+    ancestor_aria_hidden: bool = False,
+    class_name: str = "",
+    display: str = "",
+    visibility: str = "",
+    opacity: Optional[float] = 1.0,
+    width: float = 100.0,
+    height: float = 20.0,
+    right: float = 100.0,
+    bottom: float = 20.0,
+    tab_index: int = 0,
+) -> bool:
+    """Reject hidden/offscreen autofill decoys such as Microsoft's moveOffScreen."""
+    if not is_connected or aria_hidden or ancestor_aria_hidden:
+        return False
+    classes = str(class_name or "").casefold().split()
+    if "moveoffscreen" in classes:
+        return False
+    normalized_display = str(display or "").strip().casefold()
+    normalized_visibility = str(visibility or "").strip().casefold()
+    if normalized_display == "none" or normalized_visibility in {"hidden", "collapse"}:
+        return False
+    if opacity is not None and opacity <= 0.0:
+        return False
+    if width <= 0.0 or height <= 0.0:
+        return False
+    if right <= -100.0 or bottom <= -100.0:
+        return False
+    if tab_index < 0 and width <= 16.0 and height <= 16.0:
+        return False
+    return True
+
+
 def _passkey_password_transition_action(
     password_input_visible: bool,
     transition_pending: bool,
@@ -3627,6 +3698,52 @@ def do_saml_auth(
                     continue
             return None
 
+        def _input_is_visually_usable(candidate) -> bool:
+            """Filter out hidden/offscreen decoy inputs that Playwright marks visible."""
+            evaluate = getattr(candidate, "evaluate", None)
+            if not callable(evaluate):
+                return True
+            try:
+                traits = evaluate(
+                    """element => {
+                        const style = getComputedStyle(element);
+                        const rect = element.getBoundingClientRect();
+                        const parsedOpacity = style ? parseFloat(style.opacity) : 1;
+                        return {
+                            isConnected: Boolean(element.isConnected),
+                            ariaHidden: element.getAttribute('aria-hidden') === 'true',
+                            ancestorAriaHidden: Boolean(element.closest('[aria-hidden="true"]')),
+                            className: typeof element.className === 'string' ? element.className : '',
+                            display: style ? style.display : '',
+                            visibility: style ? style.visibility : '',
+                            opacity: Number.isNaN(parsedOpacity) ? null : parsedOpacity,
+                            width: rect.width,
+                            height: rect.height,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                            tabIndex: typeof element.tabIndex === 'number' ? element.tabIndex : 0,
+                        };
+                    }"""
+                )
+            except Exception:
+                return False
+            if not isinstance(traits, dict):
+                return True
+            return _input_visually_usable_traits(
+                is_connected=bool(traits.get("isConnected", True)),
+                aria_hidden=bool(traits.get("ariaHidden", False)),
+                ancestor_aria_hidden=bool(traits.get("ancestorAriaHidden", False)),
+                class_name=str(traits.get("className") or ""),
+                display=str(traits.get("display") or ""),
+                visibility=str(traits.get("visibility") or ""),
+                opacity=traits.get("opacity"),
+                width=float(traits.get("width", 100.0)),
+                height=float(traits.get("height", 20.0)),
+                right=float(traits.get("right", 100.0)),
+                bottom=float(traits.get("bottom", 20.0)),
+                tab_index=int(traits.get("tabIndex", 0)),
+            )
+
         def _first_usable_input(locator, limit: int = 20):
             """Return a visible, enabled, editable input and ignore stale panels."""
             try:
@@ -3642,6 +3759,7 @@ def do_saml_auth(
                             candidate.is_enabled(),
                             candidate.is_editable(),
                         )
+                        and _input_is_visually_usable(candidate)
                     ):
                         return candidate
                 except Exception:
@@ -3699,6 +3817,8 @@ def do_saml_auth(
                         continue
                     input_type = _normalize_text(loc.get_attribute("type"))
                     if input_type in {"hidden", "submit", "button", "checkbox", "radio", "file"}:
+                        continue
+                    if not _input_is_visually_usable(loc):
                         continue
                     yield loc
                 except Exception:
@@ -6983,9 +7103,16 @@ def do_saml_auth(
                     "password",
                     "password-unknown",
                 }
+                submission_ui_changed = bool(
+                    fingerprint_changed
+                    or (
+                        form_submission_fingerprint is not None
+                        and current_ui_fingerprint != form_submission_fingerprint
+                    )
+                )
                 if (
                     password_submission_pending
-                    and fingerprint_changed
+                    and submission_ui_changed
                     and account_state_visible
                 ):
                     raise RuntimeError(
@@ -6997,7 +7124,7 @@ def do_saml_auth(
                         usable_otp_control_progress
                         or number_match_detected
                         or (
-                            fingerprint_changed
+                            submission_ui_changed
                             and (
                                 _page_has_text(list(MICROSOFT_KMSI_MARKERS))
                                 or _page_has_text(
@@ -7014,7 +7141,7 @@ def do_saml_auth(
                         or number_match_detected
                         or password_field_visible
                         or (
-                            fingerprint_changed
+                            submission_ui_changed
                             and (
                                 _page_has_text(list(MICROSOFT_PASSKEY_MARKERS))
                                 or _page_has_text(list(MICROSOFT_KMSI_MARKERS))
@@ -7369,7 +7496,48 @@ def do_saml_auth(
                             adaptive_action == "open-alternate-methods"
                             and now < number_match_switch_deadline
                         ):
+                            password_already_submitted = bool(
+                                password_control_submitted
+                                or sensitive_action_ledger.dispatched("password")
+                            )
+                            if (
+                                password_bridge_attempts < 1
+                                and _pre_password_authenticator_prefers_password(
+                                    password_already_submitted,
+                                    should_prefer_totp,
+                                    totp_choice_visible,
+                                    _password_method_visible(),
+                                )
+                                and _select_password_method()
+                            ):
+                                password_bridge_attempts += 1
+                                password_bridge_pending_until = (
+                                    now + MICROSOFT_MFA_TRANSITION_TIMEOUT_SECONDS
+                                )
+                                number_match_switch_deadline = 0.0
+                                _report_progress("primary-authenticator-password-selected")
+                                last_mfa_switch_time = now
+                                _interruptible_pause(0.25)
+                                continue
                             if _open_number_match_totp_methods():
+                                mfa_picker_open_attempts = 1
+                                mfa_picker_debug_reported = False
+                                _report_progress("mfa-alternate-methods-opened")
+                                last_mfa_switch_time = now
+                                mfa_picker_pending_until = (
+                                    now + MICROSOFT_MFA_TRANSITION_TIMEOUT_SECONDS
+                                )
+                                mfa_picker_settle_until = (
+                                    now + MICROSOFT_METHOD_PICKER_SETTLE_SECONDS
+                                )
+                                _interruptible_pause(0.25)
+                                continue
+                            if (
+                                not password_already_submitted
+                                and _open_alternate_methods(
+                                    include_primary_credential_picker=True,
+                                )
+                            ):
                                 mfa_picker_open_attempts = 1
                                 mfa_picker_debug_reported = False
                                 _report_progress("mfa-alternate-methods-opened")
@@ -7472,6 +7640,31 @@ def do_saml_auth(
                         last_mfa_switch_time = now
                         _interruptible_pause(0.25)
                         continue
+                    if (
+                        not password_control_submitted
+                        and not sensitive_action_ledger.dispatched("password")
+                        and _page_has_text(
+                            list(MICROSOFT_PRIMARY_METHOD_PICKER_MARKERS)
+                        )
+                        and _password_method_visible()
+                        and password_bridge_attempts < 1
+                    ):
+                        if _select_password_method():
+                            password_bridge_attempts += 1
+                            filled_password = False
+                            password_input_ready_since = 0.0
+                            password_input_identity = None
+                            mfa_picker_pending_until = 0.0
+                            mfa_picker_settle_until = 0.0
+                            mfa_picker_open_attempts = 0
+                            number_match_switch_deadline = 0.0
+                            password_bridge_pending_until = (
+                                now + MICROSOFT_MFA_TRANSITION_TIMEOUT_SECONDS
+                            )
+                            last_mfa_switch_time = now
+                            _report_progress("primary-picker-password-selected")
+                            _interruptible_pause(0.25)
+                            continue
                     if (
                         _password_bridge_allowed(mfa_preference)
                         and _password_method_visible()

@@ -254,6 +254,101 @@ class ReconnectTests(unittest.TestCase):
         self.monitor.activated(self.client, None, context)
         self.client.deactivate_connection_async.assert_called_once()
 
+    def test_vpn_state_changed_user_disconnect_disarms_even_if_active_state_unknown(self):
+        self.active.get_state.return_value = NM.ActiveConnectionState.ACTIVATED
+        self.start()
+        self.monitor.vpn_changed(
+            self.active,
+            NM.VpnConnectionState.DISCONNECTED,
+            NM.VpnConnectionStateReason.USER_DISCONNECTED,
+        )
+        self.end(NM.ActiveConnectionStateReason.UNKNOWN)
+        self.now += 1000
+        self.monitor.tick()
+        self.assertIsNone(self.monitor.intent)
+        self.client.activate_connection_async.assert_not_called()
+
+    def test_added_already_deactivating_with_user_disconnect_disarms(self):
+        self.start()
+        self.end(NM.ActiveConnectionStateReason.SERVICE_STOPPED)
+        late = activation(
+            self.profile,
+            '/active/2',
+            state=NM.ActiveConnectionState.DEACTIVATING,
+        )
+        late.get_state_reason.return_value = (
+            NM.ActiveConnectionStateReason.USER_DISCONNECTED
+        )
+        self.monitor.added(self.client, late)
+        self.monitor.removed(self.client, late)
+        self.now += 1000
+        self.monitor.tick()
+        self.assertIsNone(self.monitor.intent)
+        self.client.activate_connection_async.assert_not_called()
+
+    def test_removed_with_user_disconnect_reason_without_state_changed_disarms(self):
+        self.start()
+        self.active.get_state_reason.return_value = (
+            NM.ActiveConnectionStateReason.USER_DISCONNECTED
+        )
+        self.client.get_active_connections.return_value = []
+        self.monitor.removed(self.client, self.active)
+        self.now += 1000
+        self.monitor.tick()
+        self.assertIsNone(self.monitor.intent)
+        self.client.activate_connection_async.assert_not_called()
+
+    def test_no_secrets_and_login_failed_disarm_reconnect(self):
+        for reason in (
+            NM.ActiveConnectionStateReason.NO_SECRETS,
+            NM.ActiveConnectionStateReason.LOGIN_FAILED,
+        ):
+            with self.subTest(reason=reason):
+                self.active.get_state.return_value = (
+                    NM.ActiveConnectionState.ACTIVATING
+                )
+                self.start()
+                self.end(reason)
+                self.now += 1000
+                self.monitor.tick()
+                self.assertIsNone(self.monitor.intent)
+        self.client.activate_connection_async.assert_not_called()
+
+    def test_switching_to_opt_out_profile_disarms_previous_intent(self):
+        self.start()
+        self.end(NM.ActiveConnectionStateReason.SERVICE_STOPPED)
+        other = activation(profile('vpn-2', enabled=False), '/active/2')
+        self.monitor.added(self.client, other)
+        self.assertIsNone(self.monitor.intent)
+        self.now += 1000
+        self.monitor.tick()
+        self.client.activate_connection_async.assert_not_called()
+
+    def test_server_timeout_and_network_loss_still_reconnect(self):
+        for reason in (
+            NM.ActiveConnectionStateReason.UNKNOWN,
+            NM.ActiveConnectionStateReason.DEVICE_DISCONNECTED,
+            NM.ActiveConnectionStateReason.SERVICE_STOPPED,
+            NM.ActiveConnectionStateReason.CONNECT_TIMEOUT,
+            NM.ActiveConnectionStateReason.DEPENDENCY_FAILED,
+            NM.ActiveConnectionStateReason.DEVICE_REMOVED,
+        ):
+            with self.subTest(reason=reason):
+                self.client.activate_connection_async.reset_mock()
+                self.monitor.intent = None
+                self.monitor.pending = None
+                self.monitor.tracked.clear()
+                self.monitor.disarmed_paths.clear()
+                self.active.get_state.return_value = (
+                    NM.ActiveConnectionState.ACTIVATED
+                )
+                self.active.get_state_reason.return_value = int(reason)
+                self.start()
+                self.end(reason)
+                self.now += 10
+                self.monitor.tick()
+                self.client.activate_connection_async.assert_called_once()
+
 
 def real_protocol_profile(protocol):
     """Exercise libnm's actual VPN data map, without secrets or a live tunnel."""

@@ -24,6 +24,7 @@ from core.auth import (  # noqa: E402
     MICROSOFT_KMSI_ACCEPT_LABELS,
     MICROSOFT_KMSI_MARKERS,
     MICROSOFT_NUMBER_MATCH_MARKERS,
+    MICROSOFT_NUMBER_MATCH_SELECTORS,
     MICROSOFT_NUMBER_MATCH_TOTP_ALTERNATE_LABELS,
     MICROSOFT_METHOD_PICKER_SETTLE_SECONDS,
     MICROSOFT_MFA_TRANSITION_TIMEOUT_SECONDS,
@@ -83,6 +84,7 @@ from core.auth import (  # noqa: E402
     _gp_password_stage_origin_policy_valid,
     _has_number_match_evidence,
     _https_origin_matches_vpn_institution,
+    _input_visually_usable_traits,
     _institution_domain,
     _is_actionable_control,
     _is_known_microsoft_telemetry_host,
@@ -106,6 +108,7 @@ from core.auth import (  # noqa: E402
     _password_bridge_allowed,
     _passkey_fallback_route,
     _passkey_password_transition_action,
+    _pre_password_authenticator_prefers_password,
     _password_submission_uses_strict_owning_form,
     _password_submission_classification_deadline,
     _password_submission_classification_delay,
@@ -3373,6 +3376,63 @@ class MicrosoftAuthUiTests(unittest.TestCase):
 
         run.side_effect = fake_run
         self.assertIsNone(_detect_desktop_user())
+
+    def test_hidden_moveoffscreen_decoy_inputs_are_rejected(self):
+        self.assertTrue(
+            _input_visually_usable_traits(
+                width=348.0, height=36.0, right=814.0, bottom=294.0
+            )
+        )
+        # Exact traits observed on Microsoft's ConvergedLogin passwordBrowserPrefill decoy.
+        self.assertFalse(
+            _input_visually_usable_traits(
+                aria_hidden=True,
+                class_name="moveOffScreen",
+                opacity=0.0,
+                width=10.0,
+                height=13.0,
+                right=1280.0,
+                bottom=720.0,
+                tab_index=-1,
+            )
+        )
+        self.assertFalse(_input_visually_usable_traits(class_name="form-control moveOffScreen"))
+        self.assertFalse(_input_visually_usable_traits(aria_hidden=True))
+        self.assertFalse(_input_visually_usable_traits(ancestor_aria_hidden=True))
+        self.assertFalse(_input_visually_usable_traits(opacity=0.0))
+        self.assertFalse(_input_visually_usable_traits(display="none"))
+        self.assertFalse(_input_visually_usable_traits(visibility="hidden"))
+        self.assertFalse(_input_visually_usable_traits(right=-9999.0))
+        self.assertFalse(_input_visually_usable_traits(tab_index=-1, width=10.0, height=13.0))
+
+    def test_remote_ngc_markers_and_pre_password_switch_policy(self):
+        self.assertIn("#idRemoteNGC_DisplaySign", MICROSOFT_NUMBER_MATCH_SELECTORS)
+        for marker in (
+            "Approve sign in",
+            "Anmeldung genehmigen",
+            "Approuver la connexion",
+            "Approva l'accesso",
+        ):
+            self.assertIn(marker, MICROSOFT_AUTHENTICATOR_PUSH_MARKERS)
+        self.assertIn(
+            "Utilisez votre mot de passe à la place",
+            MICROSOFT_PASSWORD_METHOD_LABELS,
+        )
+        self.assertTrue(
+            _pre_password_authenticator_prefers_password(False, True, False, True)
+        )
+        self.assertFalse(
+            _pre_password_authenticator_prefers_password(True, True, False, True)
+        )
+        self.assertFalse(
+            _pre_password_authenticator_prefers_password(False, False, False, True)
+        )
+        self.assertFalse(
+            _pre_password_authenticator_prefers_password(False, True, True, True)
+        )
+        self.assertFalse(
+            _pre_password_authenticator_prefers_password(False, True, False, False)
+        )
 
 
 class TotpTests(unittest.TestCase):

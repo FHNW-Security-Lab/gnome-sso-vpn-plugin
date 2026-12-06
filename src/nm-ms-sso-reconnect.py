@@ -18,6 +18,19 @@ from gi.repository import Gio, GLib, NM
 LOG = logging.getLogger('nm-ms-sso-reconnect')
 SERVICE_TYPE = 'org.freedesktop.NetworkManager.ms-sso'
 
+DISARM_REASONS = (
+    NM.ActiveConnectionStateReason.USER_DISCONNECTED,
+    NM.ActiveConnectionStateReason.CONNECTION_REMOVED,
+    NM.ActiveConnectionStateReason.NO_SECRETS,
+    NM.ActiveConnectionStateReason.LOGIN_FAILED,
+)
+VPN_DISARM_REASONS = (
+    NM.VpnConnectionStateReason.USER_DISCONNECTED,
+    NM.VpnConnectionStateReason.CONNECTION_REMOVED,
+    NM.VpnConnectionStateReason.NO_SECRETS,
+    NM.VpnConnectionStateReason.LOGIN_FAILED,
+)
+
 
 @dataclass
 class Intent:
@@ -36,6 +49,8 @@ class ReconnectMonitor:
         self.clock = clock
         self.intent = None
         self.tracked = {}
+        self.handlers = {}
+        self.disarmed_paths = set()
         self.ignored = set()
         self.pending = None
         self.sleeping = False
@@ -60,44 +75,119 @@ class ReconnectMonitor:
             not in {'0', 'false', 'no', 'off'}
         )
 
+    @staticmethod
+    def _state_reason(active):
+        getter = getattr(active, 'get_state_reason', None)
+        if not callable(getter):
+            return None
+        try:
+            reason = getter()
+        except Exception:
+            return None
+        return reason if isinstance(reason, int) else None
+
+    def _has_live_replacement(self, active):
+        uuid = active.get_uuid()
+        path = active.get_path()
+        return any(
+            other.get_uuid() == uuid
+            and other.get_path() != path
+            and other.get_state() < NM.ActiveConnectionState.DEACTIVATING
+            for other in self.tracked.values()
+        )
+
+    def _disarm(self, uuid, reason=None, path=None):
+        if path is not None:
+            self.disarmed_paths.add(path)
+        if not self.intent or self.intent.uuid != uuid:
+            return
+        if reason is None:
+            LOG.info('User disabled VPN reconnect for %s', self.intent.uuid)
+        else:
+            LOG.info(
+                'User disabled VPN reconnect for %s (reason %s)',
+                self.intent.uuid,
+                int(reason),
+            )
+        self.intent = None
+        if self.pending:
+            self.pending.cancel()
+
     def added(self, _client, active):
         path = active.get_path()
-        if (path in self.tracked or path in self.ignored
-                or (self.pending and self.pending.is_cancelled()
-                    and (self.intent is None
-                         or self.intent.uuid != active.get_uuid()))
-                or not self.enabled(active.get_connection())):
+        uuid = active.get_uuid()
+        connection = active.get_connection()
+        state = active.get_state()
+        reason = self._state_reason(active)
+
+        if state >= NM.ActiveConnectionState.DEACTIVATING:
+            if (
+                reason in DISARM_REASONS
+                and self.intent
+                and self.intent.uuid == uuid
+                and not self._has_live_replacement(active)
+            ):
+                self._disarm(uuid, reason=reason, path=path)
             return
-        if active.get_state() >= NM.ActiveConnectionState.DEACTIVATING:
+
+        if path in self.tracked or path in self.ignored:
             return
+        if (self.pending and self.pending.is_cancelled()
+                and (self.intent is None or self.intent.uuid != uuid)):
+            return
+        if not self.enabled(connection):
+            # A manual activation of another ms-sso profile that opts out of
+            # auto-reconnect still supersedes any earlier profile's intent.
+            if (
+                self.is_ours(connection)
+                and self.intent is not None
+                and self.intent.uuid != uuid
+            ):
+                self._disarm(self.intent.uuid)
+            return
+
         self.tracked[path] = active
-        active.connect('state-changed', self.changed)
+        signal_ids = [active.connect('state-changed', self.changed)]
+        if isinstance(active, NM.VpnConnection) or active.get_vpn():
+            try:
+                signal_ids.append(
+                    active.connect('vpn-state-changed', self.vpn_changed)
+                )
+            except TypeError:
+                pass
+        self.handlers[path] = signal_ids
         # This service supports one activation at a time. A new user choice
         # replaces the old intention; stale callbacks cannot resurrect it.
-        uuid = active.get_uuid()
         if self.intent is None or self.intent.uuid != uuid:
             if self.pending:
                 self.pending.cancel()
             self.intent = Intent(uuid)
             LOG.info('Following VPN activation %s', uuid)
-        if active.get_state() == NM.ActiveConnectionState.ACTIVATED:
-            self.changed(active, active.get_state(), 1)
+        if state == NM.ActiveConnectionState.ACTIVATED:
+            self.changed(active, state, 1)
+
+    def vpn_changed(self, active, _vpn_state, reason):
+        if not self.intent or active.get_uuid() != self.intent.uuid:
+            return
+        if self._has_live_replacement(active):
+            return
+        if reason in VPN_DISARM_REASONS:
+            self._disarm(active.get_uuid(), reason=reason, path=active.get_path())
 
     def changed(self, active, state, reason):
+        path = active.get_path()
+        if path in self.disarmed_paths:
+            return
         if not self.intent or active.get_uuid() != self.intent.uuid:
             return
         # Ignore a retired activation once a replacement exists for this UUID.
-        if any(other.get_uuid() == active.get_uuid()
-               and other.get_path() != active.get_path()
-               and other.get_state() < NM.ActiveConnectionState.DEACTIVATING
-               for other in self.tracked.values()):
+        if self._has_live_replacement(active):
             return
-        if reason in (NM.ActiveConnectionStateReason.USER_DISCONNECTED,
-                      NM.ActiveConnectionStateReason.CONNECTION_REMOVED):
-            LOG.info('User disabled VPN reconnect for %s', self.intent.uuid)
-            self.intent = None
-            if self.pending:
-                self.pending.cancel()
+        if reason in DISARM_REASONS or self._state_reason(active) in DISARM_REASONS:
+            disarm_reason = (
+                reason if reason in DISARM_REASONS else self._state_reason(active)
+            )
+            self._disarm(active.get_uuid(), reason=disarm_reason, path=path)
             return
         if state == NM.ActiveConnectionState.ACTIVATED:
             self.intent.attempts = 0
@@ -107,13 +197,29 @@ class ReconnectMonitor:
             LOG.info('VPN ended (reason %s); reconnect scheduled', int(reason))
 
     def removed(self, _client, active):
-        self.tracked.pop(active.get_path(), None)
-        self.ignored.discard(active.get_path())
+        path = active.get_path()
+        self.tracked.pop(path, None)
+        self.ignored.discard(path)
+        was_disarmed = path in self.disarmed_paths
+        self.disarmed_paths.discard(path)
+        for handler_id in self.handlers.pop(path, ()):
+            if isinstance(handler_id, int):
+                try:
+                    active.disconnect(handler_id)
+                except Exception:
+                    pass
+        if not self.intent or self.intent.uuid != active.get_uuid():
+            return
+        if self._has_live_replacement(active):
+            return
+        reason = self._state_reason(active)
+        if was_disarmed or reason in DISARM_REASONS:
+            self._disarm(active.get_uuid(), reason=reason)
+            return
         # Covers a plugin/NM crash that removed the object without a final
         # state notification. Explicit user disconnect has already cleared it.
-        if self.intent and self.intent.uuid == active.get_uuid():
-            if self.intent.retry_at == 0.0:
-                self.intent.failed(self.clock())
+        if self.intent.retry_at == 0.0:
+            self.intent.failed(self.clock())
 
     def power_signal(self, _bus, _sender, _path, _interface, signal, parameters):
         value = bool(parameters.unpack()[0])

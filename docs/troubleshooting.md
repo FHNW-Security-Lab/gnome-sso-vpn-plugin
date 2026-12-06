@@ -25,6 +25,8 @@ notification can appear when phone approval is required.
 | Log message | Meaning |
 | --- | --- |
 | `SAML flow: portal-ready` | The login portal is open |
+| `SAML flow: username-submitted` | The account username was submitted for sign-in discovery |
+| `SAML flow: primary-authenticator-password-selected` | Left Microsoft's passwordless phone prompt to sign in with password + TOTP |
 | `SAML flow: password-form-hydrating` | Waiting for the Microsoft form's scripts/bindings to be ready |
 | `SAML flow: password-action-submitted` | A password-form action was taken; authentication is not yet complete |
 | `SAML flow: credential-lookup-method-picker` | Microsoft is choosing the primary sign-in method |
@@ -183,16 +185,22 @@ discarded before one fresh login; failure of that fresh tunnel ends the
 activation instead of repeating MFA inside it. Firewall, routing, and resolver
 policy errors remain terminal and do not trigger a session refresh.
 
-Microsoft's `Check your Authenticator app` screen is recognized as a pending
-Authenticator challenge. With a configured TOTP method, the plugin can open
-the alternate methods and enter the code instead of remaining in its password
-submission wait. Authentication diagnostics include fixed UI-state flags to
-identify unrecognized screens without logging their contents.
+Microsoft's `Check your Authenticator app` and pre-password passwordless
+`Approve sign in` (`#idRemoteNGC_DisplaySign`) prompts are recognized as
+Authenticator challenges. Hidden `moveOffScreen` autofill password decoys on
+Microsoft's username page are ignored so account discovery submits cleanly
+without triggering a 180-second password-submission wait. With a configured
+TOTP method, the plugin leaves the pre-password phone prompt for password +
+TOTP; in explicit `push` mode, it surfaces the two-digit approval notification.
+Authentication diagnostics include fixed UI-state flags to identify
+unrecognized screens without logging their contents.
 
-Some FHNW Microsoft sign-in attempts can still stall after the password-form
-action. Automatic retries have recovered an observed session-expiry disconnect,
-but this does not establish that first-attempt login is fixed. Inspect both the
-failed attempt and the subsequent successful attempt when reporting this issue.
+Explicit user disconnects (including `USER_DISCONNECTED`, `CONNECTION_REMOVED`,
+`NO_SECRETS`, and `LOGIN_FAILED` on either `ActiveConnection` or
+`VpnConnection` state transitions, or switching to an opt-out `ms-sso` profile)
+disarm the reconnect observer so the VPN does not turn back on by itself. Only
+unexpected disconnections such as server session expiry or network loss trigger
+automatic reconnection.
 
 The regression suite exercises reconnect state transitions and local Chromium
 fixtures. Physical suspend/resume, every identity-provider page variant, and a
